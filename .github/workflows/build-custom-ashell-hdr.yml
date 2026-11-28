@@ -280,10 +280,12 @@ jobs:
 
           # x265 4.1 predates CMake 4: it forces policies CMP0025/CMP0054 to OLD, and the
           # runner's CMake 4.x refuses that. Upstream's own fix is OLD -> NEW; same change here.
-          # Also make any exact "Clang" compiler-id test accept "AppleClang".
           sed -i '' -e 's/CMP0025 OLD/CMP0025 NEW/' -e 's/CMP0054 OLD/CMP0054 NEW/' source/CMakeLists.txt
-          perl -pi -e 's/(CMAKE_(?:C|CXX)_COMPILER_ID)\s+STREQUAL\s+"Clang"/$1 MATCHES "Clang"/g' source/CMakeLists.txt
-          grep -n "CMP0025\|CMP0054" source/CMakeLists.txt
+          # With CMP0025=NEW Apple's compiler is reported as "AppleClang", so an exact test for
+          # "Clang" fails, x265 never sets its GCC/Clang flag and silently drops -DHAVE_NEON etc.
+          # (that is what broke intrapred-prim.cpp). Make those tests accept AppleClang.
+          sed -i '' -E 's/STREQUAL[[:space:]]+"Clang"/MATCHES "Clang"/g' source/CMakeLists.txt
+          grep -n "CMP0025\|CMP0054\|COMPILER_ID" source/CMakeLists.txt || true
           if grep -qE "CMP00(25|54) OLD" source/CMakeLists.txt; then echo "::error::x265 policy patch did not apply"; exit 1; fi
 
           # Make every compiler call (including x265's hand-made assembler commands, which
@@ -292,20 +294,20 @@ jobs:
           export IPHONEOS_DEPLOYMENT_TARGET="$MIN_OS"
           NCPU="$(sysctl -n hw.ncpu)"
 
-          build_x265() {   # $1 = extra cmake flags, $2 = attempt number
-            local EXTRA="$1" N="$2"
+          build_x265() {   # $1 = extra cmake flags, $2 = attempt number, $3 = extra C++ defines
+            local EXTRA="$1" N="$2" CXXDEFS="${3:-}"
             local LOG="$GITHUB_WORKSPACE/x265-attempt-$N.log"
             local COMMON="$IOS_CMAKE -DENABLE_SHARED=OFF -DENABLE_CLI=OFF $EXTRA"
             rm -rf b8 b10 b12
             {
-              cmake -S source -B b12 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF &&
+              cmake -S source -B b12 -G "Unix Makefiles" $COMMON ${CXXDEFS:+-DCMAKE_CXX_FLAGS="$CXXDEFS"} -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF &&
               cmake --build b12 -j"$NCPU" &&
-              cmake -S source -B b10 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF &&
+              cmake -S source -B b10 -G "Unix Makefiles" $COMMON ${CXXDEFS:+-DCMAKE_CXX_FLAGS="$CXXDEFS"} -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF &&
               cmake --build b10 -j"$NCPU" &&
               mkdir -p b8 &&
               cp b10/libx265.a b8/libx265_main10.a &&
               cp b12/libx265.a b8/libx265_main12.a &&
-              cmake -S source -B b8 -G "Unix Makefiles" $COMMON \
+              cmake -S source -B b8 -G "Unix Makefiles" $COMMON ${CXXDEFS:+-DCMAKE_CXX_FLAGS="$CXXDEFS"} \
                 -DEXTRA_LIB="x265_main10.a;x265_main12.a" -DEXTRA_LINK_FLAGS=-L. \
                 -DLINKED_10BIT=ON -DLINKED_12BIT=ON &&
               cmake --build b8 -j"$NCPU" &&
@@ -322,13 +324,17 @@ jobs:
             }
           }
 
+          # Attempt 1: ARM assembly, compiler-id fixed.
+          # Attempt 2: same, with the DotProd/I8MM variants off and NEON macros forced on.
+          # Attempt 3: no assembly at all (works, but much slower).
           ok=0; n=1
-          for FLAGS in \
-            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCROSS_COMPILE_ARM64=ON -DENABLE_SVE=OFF -DENABLE_SVE2=OFF" \
-            "-DENABLE_SVE=OFF -DENABLE_SVE2=OFF" \
-            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DENABLE_ASSEMBLY=OFF"; do
-            echo "=== x265 attempt $n: $FLAGS"
-            if build_x265 "$FLAGS" "$n"; then ok=1; break; fi
+          for ATT in \
+            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DGCC=1 -DENABLE_SVE=OFF -DENABLE_SVE2=OFF|" \
+            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DGCC=1 -DENABLE_SVE=OFF -DENABLE_SVE2=OFF -DENABLE_NEON_DOTPROD=OFF -DENABLE_NEON_I8MM=OFF|-DHAVE_NEON=1 -DX265_ARCH_ARM64=1" \
+            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DENABLE_ASSEMBLY=OFF|"; do
+            FLAGS="${ATT%%|*}"; DEFS="${ATT#*|}"
+            echo "=== x265 attempt $n: $FLAGS  [defs: $DEFS]"
+            if build_x265 "$FLAGS" "$n" "$DEFS"; then ok=1; break; fi
             n=$((n+1))
           done
           [ "$ok" = 1 ] || { echo "::error::libx265 could not be built"; exit 1; }
@@ -459,7 +465,17 @@ jobs:
           fi
           echo "=== external libraries enabled in this FFmpeg build ==="
           grep -E '^CONFIG_(LIBSVTAV1|LIBOPUS|LIBDAV1D|LIBZIMG|LIBX265|GPL)=' ffbuild/config.mak || true
-          make install > /dev/null
+          POSTLOG="$GITHUB_WORKSPACE/ffmpeg-post.log"; : > "$POSTLOG"
+          run_post() {
+            echo "+ $*" >> "$POSTLOG"
+            if ! "$@" >> "$POSTLOG" 2>&1; then
+              echo "::error::command failed: $*"
+              grep -nE "error|Undefined|undefined|ld: |not found" "$POSTLOG" | tail -n 40 || true
+              echo "--- last 40 lines of ffmpeg-post.log ---"; tail -n 40 "$POSTLOG"
+              exit 1
+            fi
+          }
+          run_post make install
 
           # Turn the fftools objects into loadable command dylibs.
           FFMPEG_OBJS=$(find fftools -name '*.o' ! -name 'ffprobe.o' | sort)
@@ -472,8 +488,8 @@ jobs:
                 -framework CoreVideo -framework CoreFoundation -framework Security \
                 -lz -lbz2 -liconv -lm"
 
-          xcrun -sdk iphoneos clang $LINK $FFMPEG_OBJS -o "$OUT/libffmpeg.dylib" $LIBS
-          xcrun -sdk iphoneos clang $LINK $FFPROBE_OBJS -o "$OUT/libffprobe.dylib" $LIBS
+          run_post xcrun -sdk iphoneos clang $LINK $FFMPEG_OBJS -o "$OUT/libffmpeg.dylib" $LIBS
+          run_post xcrun -sdk iphoneos clang $LINK $FFPROBE_OBJS -o "$OUT/libffprobe.dylib" $LIBS
 
       # ------------------------------------------------------------------
       - name: Build 7-Zip (7zz) - optional, may fail without stopping the build
@@ -748,4 +764,5 @@ jobs:
             ffmpeg-build.log
             ffmpeg-configure-*.log
             x265-attempt-*.log
+            ffmpeg-post.log
             ffmpeg/ffbuild/config.log
