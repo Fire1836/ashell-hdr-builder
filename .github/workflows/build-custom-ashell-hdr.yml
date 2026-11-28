@@ -2,12 +2,18 @@ name: Build a-Shell EXTRAS (SVT-AV1-HDR + FFmpeg + opus/dav1d/x265/zimg + 7zz) f
 
 on:
   workflow_dispatch:
+    inputs:
+      strict_libs:
+        description: "Fail the build if libopus or libx265 are missing (untick to fall back without them)"
+        type: boolean
+        default: true
 
 defaults:
   run:
     shell: bash
 
 env:
+  STRICT_LIBS: ${{ inputs.strict_libs }}
   ASHELL: ${{ github.workspace }}/a-shell
   SYSROOT: ${{ github.workspace }}/sysroot
   OUT: ${{ github.workspace }}/custom_libs
@@ -265,33 +271,64 @@ jobs:
           make install
           test -f "$SYSROOT/lib/libzimg.a"
 
-      - name: Build libx265 - 8/10/12-bit, GPL (optional)
+      - name: Build libx265 - 8/10/12-bit, GPL (optional unless strict)
         continue-on-error: true
         run: |
           git clone --depth 1 --branch 4.1 https://bitbucket.org/multicoreware/x265_git.git x265 \
             || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git x265
           cd x265
-          COMMON="$IOS_CMAKE -DENABLE_SHARED=OFF -DENABLE_CLI=OFF -DENABLE_SVE=OFF -DENABLE_SVE2=OFF"
 
-          cmake -S source -B b12 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF
-          cmake --build b12 -j"$(sysctl -n hw.ncpu)"
+          # Make every compiler call (including x265's hand-made assembler commands, which
+          # bypass CMake's flags) target the iPhone SDK instead of macOS.
+          export SDKROOT="$SDK_PATH"
+          export IPHONEOS_DEPLOYMENT_TARGET="$MIN_OS"
+          NCPU="$(sysctl -n hw.ncpu)"
 
-          cmake -S source -B b10 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF
-          cmake --build b10 -j"$(sysctl -n hw.ncpu)"
+          build_x265() {   # $1 = extra cmake flags, $2 = attempt number
+            local EXTRA="$1" N="$2"
+            local LOG="$GITHUB_WORKSPACE/x265-attempt-$N.log"
+            local COMMON="$IOS_CMAKE -DENABLE_SHARED=OFF -DENABLE_CLI=OFF $EXTRA"
+            rm -rf b8 b10 b12
+            {
+              cmake -S source -B b12 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DMAIN12=ON -DEXPORT_C_API=OFF &&
+              cmake --build b12 -j"$NCPU" &&
+              cmake -S source -B b10 -G "Unix Makefiles" $COMMON -DHIGH_BIT_DEPTH=ON -DEXPORT_C_API=OFF &&
+              cmake --build b10 -j"$NCPU" &&
+              mkdir -p b8 &&
+              cp b10/libx265.a b8/libx265_main10.a &&
+              cp b12/libx265.a b8/libx265_main12.a &&
+              cmake -S source -B b8 -G "Unix Makefiles" $COMMON \
+                -DEXTRA_LIB="x265_main10.a;x265_main12.a" -DEXTRA_LINK_FLAGS=-L. \
+                -DLINKED_10BIT=ON -DLINKED_12BIT=ON &&
+              cmake --build b8 -j"$NCPU" &&
+              mv b8/libx265.a b8/libx265_main.a &&
+              libtool -static -o b8/libx265.a b8/libx265_main.a b8/libx265_main10.a b8/libx265_main12.a &&
+              xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -miphoneos-version-min="$MIN_OS" \
+                -Wl,-all_load b8/libx265.a -lc++ -o b8/linktest.dylib &&
+              cmake --install b8
+            } > "$LOG" 2>&1 || {
+              echo "--- x265 attempt $N FAILED. Errors:"
+              grep -n -A12 -E "CMake Error|error:|Undefined symbols|ld: " "$LOG" | head -70 || true
+              echo "--- last 25 lines:"; tail -n 25 "$LOG"
+              return 1
+            }
+          }
 
-          mkdir -p b8
-          cp b10/libx265.a b8/libx265_main10.a
-          cp b12/libx265.a b8/libx265_main12.a
-          cmake -S source -B b8 -G "Unix Makefiles" $COMMON \
-            -DEXTRA_LIB="x265_main10.a;x265_main12.a" -DEXTRA_LINK_FLAGS=-L. \
-            -DLINKED_10BIT=ON -DLINKED_12BIT=ON
-          cmake --build b8 -j"$(sysctl -n hw.ncpu)"
-
-          # merge the three bit depths into one static library
-          mv b8/libx265.a b8/libx265_main.a
-          libtool -static -o b8/libx265.a b8/libx265_main.a b8/libx265_main10.a b8/libx265_main12.a
-          cmake --install b8
+          ok=0; n=1
+          for FLAGS in \
+            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCROSS_COMPILE_ARM64=ON -DENABLE_SVE=OFF -DENABLE_SVE2=OFF" \
+            "-DENABLE_SVE=OFF -DENABLE_SVE2=OFF" \
+            "-DCMAKE_SYSTEM_PROCESSOR=aarch64 -DENABLE_ASSEMBLY=OFF"; do
+            echo "=== x265 attempt $n: $FLAGS"
+            if build_x265 "$FLAGS" "$n"; then ok=1; break; fi
+            n=$((n+1))
+          done
+          [ "$ok" = 1 ] || { echo "::error::libx265 could not be built"; exit 1; }
+          if [ "$n" -eq 3 ]; then
+            echo "::warning::x265 was built WITHOUT its ARM assembly - it will work but encode much slower"
+          fi
           test -f "$SYSROOT/lib/libx265.a"
+          echo "x265 OK (attempt $n)"
 
       # ------------------------------------------------------------------
       - name: Build FFmpeg + FFprobe (libsvtav1, VideoToolbox)
@@ -378,13 +415,21 @@ jobs:
             fi
           done
           NOX265=$(echo "$FULL" | sed -e 's/--enable-libx265//' -e 's/--enable-gpl//')
-          ATTEMPTS=("$FULL" "$NOX265" "")
+          if [ "${STRICT_LIBS:-false}" = "true" ]; then
+            # libopus and libx265 are REQUIRED: no silent fallback.
+            for need in opus x265; do
+              pkg-config --exists "$need" || { echo "::error::STRICT mode: required library '$need' was not built (see its step above)"; exit 1; }
+            done
+            ATTEMPTS=("$FULL")
+          else
+            ATTEMPTS=("$FULL" "$NOX265" "")
+          fi
 
           # Try everything first. If configure or make fails because of an optional
           # library, retry without x265, then without any optional library.
           FLOG="$GITHUB_WORKSPACE/ffmpeg-build.log"
           built=0
-          for i in 0 1 2; do
+          for i in "${!ATTEMPTS[@]}"; do
             EXTRA="${ATTEMPTS[$i]}"
             if [ "$i" -gt 0 ] && [ "$EXTRA" = "${ATTEMPTS[$((i-1))]}" ]; then continue; fi
             echo "=== FFmpeg attempt $((i+1)), optional flags: [$EXTRA]"
@@ -694,4 +739,5 @@ jobs:
             svt-build.log
             ffmpeg-build.log
             ffmpeg-configure-*.log
+            x265-attempt-*.log
             ffmpeg/ffbuild/config.log
