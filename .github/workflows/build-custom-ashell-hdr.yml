@@ -278,6 +278,14 @@ jobs:
             || git clone --depth 1 https://bitbucket.org/multicoreware/x265_git.git x265
           cd x265
 
+          # x265 4.1 predates CMake 4: it forces policies CMP0025/CMP0054 to OLD, and the
+          # runner's CMake 4.x refuses that. Upstream's own fix is OLD -> NEW; same change here.
+          # Also make any exact "Clang" compiler-id test accept "AppleClang".
+          sed -i '' -e 's/CMP0025 OLD/CMP0025 NEW/' -e 's/CMP0054 OLD/CMP0054 NEW/' source/CMakeLists.txt
+          perl -pi -e 's/(CMAKE_(?:C|CXX)_COMPILER_ID)\s+STREQUAL\s+"Clang"/$1 MATCHES "Clang"/g' source/CMakeLists.txt
+          grep -n "CMP0025\|CMP0054" source/CMakeLists.txt
+          if grep -qE "CMP00(25|54) OLD" source/CMakeLists.txt; then echo "::error::x265 policy patch did not apply"; exit 1; fi
+
           # Make every compiler call (including x265's hand-made assembler commands, which
           # bypass CMake's flags) target the iPhone SDK instead of macOS.
           export SDKROOT="$SDK_PATH"
